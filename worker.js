@@ -1,7 +1,7 @@
 /* global importScripts, self, pdfjsLib, Tesseract, OffscreenCanvas, ImageData */
 "use strict";
 
-importScripts("./vendor/pdf.min.js", "./engine.js");
+importScripts("./vendor/pdf.min.js", "./engine.js?v=20261229-2");
 
 const engine = self.PQEngine;
 const baseURL = new URL("./", self.location.href);
@@ -106,9 +106,33 @@ async function recognizeBoxes(canvas) {
   const result = await worker.recognize(blob, {}, { blocks: true, text: true });
   const words = ocrWords(result.data);
   if (!words.length) throw new Error("OCR 未识别到可用文字");
-  return words.filter(word => word.text && word.text.trim() && word.bbox).map(word => {
+  const boxes = words.filter(word => word.text && word.text.trim() && word.bbox).map(word => {
     const { x0, y0, x1, y1 } = word.bbox;
     return { text: word.text.trim(), x0, y0, x1, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, confidence: word.confidence || 0 };
+  });
+  return boxes;
+}
+async function recognizeRotatedBoxes(canvas, clockwise) {
+  const rotated = new OffscreenCanvas(canvas.height, canvas.width);
+  const context = rotated.getContext("2d");
+  if (clockwise) {
+    context.translate(canvas.height, 0);
+    context.rotate(Math.PI / 2);
+  } else {
+    context.translate(0, canvas.width);
+    context.rotate(-Math.PI / 2);
+  }
+  context.drawImage(canvas, 0, 0);
+  const boxes = await recognizeBoxes(rotated);
+  return boxes.map(box => {
+    const original = clockwise ? {
+      x0: box.y0, y0: canvas.height - box.x1,
+      x1: box.y1, y1: canvas.height - box.x0,
+    } : {
+      x0: canvas.width - box.y1, y0: box.x0,
+      x1: canvas.width - box.y0, y1: box.x1,
+    };
+    return { ...box, ...original, cx: (original.x0 + original.x1) / 2, cy: (original.y0 + original.y1) / 2 };
   });
 }
 async function selectCandidates(pdf, options, textCache) {
@@ -136,17 +160,18 @@ async function selectCandidates(pdf, options, textCache) {
   const scanCount = Math.min(pdf.numPages, 100);
   for (let index = 0; index < scanCount; index++) {
     const page = await pdf.getPage(index + 1);
-    let rendered;
     try {
       rendered = await renderPage(page, 60);
     } catch (_) {
-      throw new Error("此多页扫描 PDF 无法在当前浏览器中自动缩图选页；请手动输入 PQ 图所在页码后重试");
+      page.cleanup();
+      continue;
     }
     const score = engine.quickFrameScore(rendered.gray);
     frameCandidates.push({ index, score, source: "页面图框评分" });
     page.cleanup();
     postProgress(16 + 10 * (index + 1) / scanCount, "扫描图框候选", `检查第 ${index + 1} / ${scanCount} 页`, "read");
   }
+  if (!frameCandidates.length) throw new Error("此多页扫描 PDF 无法在当前浏览器中自动缩图选页；请手动输入 PQ 图所在页码后重试");
   frameCandidates.sort((a, b) => b.score - a.score || a.index - b.index);
   const bestScore = frameCandidates[0] ? frameCandidates[0].score : 0;
   return frameCandidates.filter(item => item.score >= Math.max(2, bestScore * 0.55)).slice(0, 4);
@@ -179,17 +204,29 @@ async function processPDF(buffer, options) {
         const missingUnits = calibration && (!(options.xUnit || calibration.x.unit) || !(options.yUnit || calibration.y.unit));
         if (!calibration || missingUnits) {
           postProgress(27, "文字标定不足，启动 OCR", `识别第 ${pageNumber} 页刻度与单位`, "axes");
-          const ocrBoxes = await recognizeBoxes(rendered.canvas);
+          let ocrBoxes = await recognizeBoxes(rendered.canvas);
           let ocrCalibration = engine.calibrate(rendered.gray, ocrBoxes, options);
           if (!ocrCalibration && calibration && missingUnits) {
             const unitBoxes = boxes.filter(box => engine.detectFlowUnit(box.text) || engine.detectPressureUnit(box.text));
             ocrCalibration = engine.calibrate(rendered.gray, ocrBoxes.concat(unitBoxes), options);
           }
-          const unitCompleteness = value => value ? Number(Boolean(value.x.unit)) + Number(Boolean(value.y.unit)) : -1;
-          if (ocrCalibration && unitCompleteness(ocrCalibration) >= unitCompleteness(calibration)) {
-            calibration = ocrCalibration;
-            source = "浏览器 OCR + 网格线";
+          const unitCompleteness = value => value ? Number(Boolean(options.xUnit || value.x.unit)) + Number(Boolean(options.yUnit || value.y.unit)) : -1;
+          const calibrationRank = value => value ? unitCompleteness(value) * 1e9 + value.score : -1;
+          let usedRotation = false;
+          for (const clockwise of [true, false]) {
+            if (ocrCalibration && unitCompleteness(ocrCalibration) === 2) break;
+            postProgress(30, "识别竖排刻度", clockwise ? "顺时针旋转页面补充 OCR" : "逆时针旋转页面补充 OCR", "axes");
+            ocrBoxes = ocrBoxes.concat(await recognizeRotatedBoxes(rendered.canvas, clockwise));
+            const rotatedCalibration = engine.calibrate(rendered.gray, ocrBoxes, options);
+            if (rotatedCalibration && calibrationRank(rotatedCalibration) > calibrationRank(ocrCalibration)) {
+              ocrCalibration = rotatedCalibration;
+              usedRotation = true;
+            }
+          }
+          if (ocrCalibration && calibrationRank(ocrCalibration) >= calibrationRank(calibration)) {            calibration = ocrCalibration;
+            source = usedRotation ? "浏览器旋转 OCR + 网格线" : "浏览器 OCR + 网格线";
             warnings.push("PDF 文字层不足以完成标定，已使用本地 Tesseract OCR");
+            if (usedRotation) warnings.push("普通 OCR 标定不完整，已通过旋转页面识别竖排刻度并转换回原坐标");
             warnings.push("扫描件 OCR 为实验功能：请重点核对双单位刻度列、页码与叠图后再使用 CSV");
           }
         }
