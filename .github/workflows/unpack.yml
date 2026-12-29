@@ -2,6 +2,9 @@ name: Unpack PQ browser tool
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/unpack.yml
 
 permissions:
   contents: write
