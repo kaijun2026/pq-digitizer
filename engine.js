@@ -18,6 +18,7 @@ const PQEngine = (() => {
   function canonical(text) {
     return String(text || "").toLowerCase()
       .replace(/[³]/g, "3").replace(/[²]/g, "2").replace(/h₂o/g, "h2o")
+      .replace(/hz20/g, "h2o").replace(/m\s*[°º]\s*(?:\/|\s)\s*min/g, "m3min")
       .replace(/h20|h0/g, "h2o").replace(/cubic\s*meter/g, "m3")
       .replace(/cubic\s*meter/g, "m3").replace(/cubic\s*feet|cubic\s*foot/g, "cfm")
       .replace(/inch(?:es)?/g, "in").replace(/millimeter/g, "mm")
@@ -125,24 +126,27 @@ const PQEngine = (() => {
     const addSequence = members => {
       const text = members.map(item => item.text).join(" ");
       const key = detectUnit(text, kind);
-      if (!key) return;
+      if (!key) return null;
       const x0 = Math.min(...members.map(item => item.x0));
       const x1 = Math.max(...members.map(item => item.x1));
       const y0 = Math.min(...members.map(item => item.y0));
       const y1 = Math.max(...members.map(item => item.y1));
-      if (x1 - x0 > 0.24 * width || y1 - y0 > 0.16 * height) return;
-      found.push({ text, key, x0, x1, y0, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 });
+      if (x1 - x0 <= 0.24 * width && y1 - y0 <= 0.16 * height) {
+        found.push({ text, key, x0, x1, y0, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 });
+      }
+      return key;
     };
     // PDF 常把上标/下标拆成独立文本项：(M + 3 + /MIN.)、(mm H + 2 + O)。
     // 只连接内容流中相邻且空间范围有限的短片段，避免跨表格拼接。
     for (let i = 0; i < boxes.length; i++) {
+      if (parseNumber(boxes[i].text) !== null) continue;
       const members = [];
       let length = 0;
       for (let j = i; j < Math.min(boxes.length, i + 4); j++) {
         length += boxes[j].text.length + 1;
         if (length > 48) break;
         members.push(boxes[j]);
-        addSequence(members);
+        if (addSequence(members)) break;
       }
     }
     return found;
