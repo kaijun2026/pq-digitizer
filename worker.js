@@ -80,8 +80,8 @@ async function getOCRWorker() {
     workerPath: new URL("vendor/tesseract-worker.min.js", baseURL).href,
     corePath: new URL("vendor/core", baseURL).href,
     langPath: new URL("vendor/lang", baseURL).href,
-    gzip: false,
-    cacheMethod: "none",
+    gzip: true,
+    cacheMethod: "write",
     logger: message => {
       if (message.status === "recognizing text") postProgress(30 + (message.progress || 0) * 28, "浏览器 OCR 识别刻度", `OCR ${Math.round((message.progress || 0) * 100)}%`, "axes");
       else if (message.status) postProgress(27, "初始化浏览器 OCR", message.status, "axes");
