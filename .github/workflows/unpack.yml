@@ -1,0 +1,44 @@
+name: Unpack PQ browser tool
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Unpack static source and publish one commit
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          archive_path = Path("pq_browser_single_pdf.zip")
+          if not archive_path.is_file():
+              raise SystemExit("pq_browser_single_pdf.zip is missing")
+          with ZipFile(archive_path) as archive:
+              for name in archive.namelist():
+                  parts = Path(name).parts
+                  if name.startswith("/") or ".." in parts:
+                      raise SystemExit(f"Unsafe archive path: {name}")
+              archive.extractall(".")
+          if not Path("index.html").is_file() or not Path("worker.js").is_file():
+              raise SystemExit("Archive does not contain the expected static application")
+          PY
+          rm -f pq_browser_single_pdf.zip
+          rm -f .github/workflows/unpack.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No unpacked changes to commit"
+            exit 1
+          fi
+          git commit -m "Deploy browser PQ digitizer"
+          git push origin main
