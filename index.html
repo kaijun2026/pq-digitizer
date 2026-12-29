@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="在浏览器本地从风扇规格书 PDF 中提取 PQ 曲线，预览叠图并下载 CSV。">
+  <title>PQ Curve · 浏览器单文件版</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="PQ Curve 首页">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 36 36"><path d="M7 29V7M7 29h23"/><path class="brand-curve" d="M9 10c5 0 5 8 10 11s5 6 10 7"/></svg>
+      </span>
+      <span><strong>PQ Curve</strong><small>BROWSER EDITION</small></span>
+    </a>
+    <div class="privacy-badge"><span></span>100% 浏览器本地处理</div>
+  </header>
+
+  <main class="page-shell">
+    <section class="hero">
+      <div>
+        <p class="eyebrow">FAN DATASHEET DIGITIZER</p>
+        <h1>从规格书到 PQ 数据，<br>只在当前网页里完成。</h1>
+        <p class="hero-copy">选择一个 PDF，自动定位 PQ 曲线页、读取坐标并提取数据。<br>文件不会上传，处理消耗的是打开本网页的电脑资源。</p>
+      </div>
+      <div class="hero-features" aria-label="产品特点">
+        <div><strong>01</strong><span>单文件<br><small>自动寻找 PQ 页</small></span></div>
+        <div><strong>02</strong><span>可核对<br><small>原图曲线叠加预览</small></span></div>
+        <div><strong>03</strong><span>可导出<br><small>CFM / inH₂O CSV</small></span></div>
+      </div>
+    </section>
+
+    <div class="workspace-grid">
+      <section class="panel setup-panel">
+        <div class="section-heading">
+          <span class="step-number">01</span>
+          <div><h2>选择风扇规格书</h2><p>文字型 PDF 自动处理；扫描件 OCR 为实验功能</p></div>
+        </div>
+        <input id="pdf-input" class="visually-hidden" type="file" accept="application/pdf,.pdf" aria-label="选择 PDF 文件">
+        <div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-label="选择或拖入 PDF">
+          <span class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v5h14v-5"/></svg></span>
+          <strong>拖入一个 PDF，或 <u>浏览文件</u></strong>
+          <span>仅当前浏览器标签页可访问该文件</span>
+        </div>
+        <div id="file-summary" class="file-summary" hidden>
+          <div><span id="file-name"></span><button id="remove-file" class="text-button" type="button">移除</button></div>
+          <small id="file-size"></small>
+        </div>
+
+        <details class="advanced-options">
+          <summary>处理选项 <small>通常无需修改</small></summary>
+          <div class="options-body">
+            <div class="field-grid two-columns">
+              <label>PDF 页码（留空自动）<input id="page-number" type="number" min="1" step="1" placeholder="自动选页"></label>
+              <label>渲染精度<select id="dpi"><option value="180">180 DPI · 较快</option><option value="220" selected>220 DPI · 推荐</option><option value="260">260 DPI · 更精细</option></select></label>
+              <label>流量轴单位<select id="x-unit"><option value="">自动识别</option><option value="cfm">CFM</option><option value="m3min">m³/min</option><option value="m3h">m³/h</option><option value="lmin">L/min</option><option value="ls">L/s</option></select></label>
+              <label>静压轴单位<select id="y-unit"><option value="">自动识别</option><option value="inh2o">inH₂O</option><option value="mmh2o">mmH₂O</option><option value="pa">Pa</option><option value="kpa">kPa</option><option value="mh2o">mH₂O</option></select></label>
+              <label>CSV 采样点数<select id="sample-count"><option value="101">101 点</option><option value="201" selected>201 点</option><option value="401">401 点</option></select></label>
+            </div>
+          </div>
+        </details>
+        <div class="form-actions">
+          <button id="start-button" class="primary-button" type="button" disabled>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2a8 8 0 1 0 8 8h-2a6 6 0 1 1-6-6V2z"/><path d="M10 0v6l5-3z"/></svg>
+            开始提取
+          </button>
+          <button id="cancel-button" class="secondary-button" type="button" hidden>取消处理</button>
+        </div>
+        <p id="form-error" class="form-error" role="alert" hidden></p>
+      </section>
+
+      <section class="panel status-panel">
+        <div class="section-heading compact">
+          <span class="step-number">02</span>
+          <div><h2>处理状态</h2><p>复杂扫描件的 OCR 可能需要更长时间</p></div>
+        </div>
+        <div id="idle-state" class="idle-state">
+          <svg class="mini-chart" viewBox="0 0 320 150" aria-hidden="true">
+            <path class="chart-grid" d="M45 25h245M45 60h245M45 95h245M45 130h245M45 25v105M106 25v105M167 25v105M228 25v105M290 25v105"/>
+            <path class="chart-line" d="M47 35c30 4 33 39 67 49s51 7 79 22 44 22 91 24"/>
+            <circle cx="47" cy="35" r="4"/><circle cx="284" cy="130" r="4"/>
+          </svg>
+          <h3>等待选择 PDF</h3>
+          <p>处理期间可以继续使用其他网页。<br>关闭或刷新本页会中止当前任务。</p>
+        </div>
+        <div id="active-state" class="active-state" hidden>
+          <div class="status-line"><span id="status-chip" class="status-chip running">处理中</span><span id="progress-percent">0%</span></div>
+          <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+          <div class="progress-meta"><span id="progress-stage">准备解析 PDF</span><span>本地 Worker</span></div>
+          <div id="current-step" class="current-file">正在初始化 PDF.js…</div>
+          <ol class="process-steps">
+            <li id="step-read">读取与选页</li><li id="step-axes">定位坐标轴</li><li id="step-curve">提取与换算</li><li id="step-output">生成结果</li>
+          </ol>
+        </div>
+      </section>
+    </div>
+
+    <section id="result-panel" class="panel result-panel" hidden>
+      <div class="result-heading">
+        <div class="section-heading compact"><span class="step-number success-step">03</span><div><h2>提取结果</h2><p id="result-subtitle"></p></div></div>
+        <div class="result-actions"><button id="download-overlay" class="secondary-button" type="button">下载叠图 PNG</button><button id="download-csv" class="primary-button" type="button">下载曲线 CSV</button></div>
+      </div>
+      <div class="result-grid">
+        <div class="preview-wrap"><canvas id="preview-canvas"></canvas><div class="preview-legend"><span><i class="legend-line"></i>提取曲线</span><span><i class="legend-box"></i>检测到的坐标区</span></div></div>
+        <aside class="result-summary">
+          <div class="metric-grid">
+            <div><span>最大风量 Qmax</span><strong id="q-max">—</strong><small>CFM</small></div>
+            <div><span>最大静压 Pmax</span><strong id="p-max">—</strong><small>inH₂O</small></div>
+            <div><span>PDF 页码</span><strong id="result-page">—</strong><small>页</small></div>
+            <div><span>数据点</span><strong id="result-points">—</strong><small>点</small></div>
+          </div>
+          <dl class="calibration-list"><div><dt>原始流量刻度</dt><dd id="raw-x-unit">—</dd></div><div><dt>原始静压刻度</dt><dd id="raw-y-unit">—</dd></div><div><dt>标定来源</dt><dd id="calibration-source">—</dd></div><div><dt>坐标范围</dt><dd id="axis-ranges">—</dd></div></dl>
+          <details id="diagnostics"><summary>处理详情与提示</summary><ul id="warning-list"></ul></details>
+        </aside>
+      </div>
+    </section>
+
+    <section class="scope-note"><strong>首版适用范围</strong><span>单个 PDF、线性坐标、单条 PQ 曲线；文字型 PDF 已做样本回归。扫描件 OCR 为实验功能，可能需手动指定页码与单位。对数坐标、多曲线、多型号共用图表及旋转/低清扫描件请核对后再用；自动结果不能替代工程复核。</span></section>
+  </main>
+
+  <footer>PDF.js · Tesseract.js · 无服务器 / 无上传 / 无数据库</footer>
+  <script src="./app.js" defer></script>
+</body>
+</html>
