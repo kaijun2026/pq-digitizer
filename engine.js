@@ -121,6 +121,21 @@ const PQEngine = (() => {
     const range = Math.max(...values) - Math.min(...values);
     return { slope, intercept, rms, relative: rms / Math.max(range, 1e-9) };
   }
+  // 图框四边通常就是坐标轴最外侧的刻度位置。逐点最小二乘会把端刻度略微向内收，
+  // 导致 0 刻度算不出 0（例如纵轴读成 0.021–23.996，而刻度文字是 0–24.0）。
+  // 端刻度与图框边界足够接近时，直接用两端刻度重建映射，让原点与端点落在图框上。
+  function anchorAxis(fit, samples, edgeStart, edgeEnd) {
+    if (!fit || samples.length < 4 || !(edgeEnd > edgeStart)) return null;
+    const startValue = samples[0].value;
+    const endValue = samples[samples.length - 1].value;
+    const span = Math.abs(endValue - startValue);
+    if (!(span > 0)) return null;
+    const tolerance = 0.015 * span;
+    if (Math.abs(fit.slope * edgeStart + fit.intercept - startValue) > tolerance) return null;
+    if (Math.abs(fit.slope * edgeEnd + fit.intercept - endValue) > tolerance) return null;
+    const slope = (endValue - startValue) / (edgeEnd - edgeStart);
+    return { slope, intercept: startValue - slope * edgeStart, rms: fit.rms, relative: fit.relative, anchored: true };
+  }
   function unitDetections(boxes, kind, width, height) {
     const found = [];
     const addSequence = members => {
@@ -354,8 +369,10 @@ const PQEngine = (() => {
         const grid = gridPositions(gray, box);
         const xSamples = snapSamples(x.samples, grid.x);
         const ySamples = snapSamples(y.samples, grid.y);
-        const xf = linearFit(xSamples);
-        const yf = linearFit(ySamples);
+        const xRaw = linearFit(xSamples);
+        const yRaw = linearFit(ySamples);
+        const xf = anchorAxis(xRaw, xSamples, box.left, box.right) || xRaw;
+        const yf = anchorAxis(yRaw, ySamples, box.top, box.bottom) || yRaw;
         if (!xf || !yf || xf.slope <= 0 || yf.slope >= 0 || xf.relative > 0.08 || yf.relative > 0.08) continue;
         const score = 0.25 * (x.score + y.score) + pqBonus
           - Math.abs(x.cross - raw.bottom) / (0.005 * height)
@@ -378,6 +395,8 @@ const PQEngine = (() => {
       `Y 轴使用 ${best.y.samples.length} 个线性刻度，原始单位 ${best.y.label}`,
       `绘图区：(${best.box.left}, ${best.box.top}) – (${best.box.right}, ${best.box.bottom})`,
     ];
+    if (best.x.anchored) best.warnings.push("X 轴两端刻度已对齐图框，坐标原点与端点按刻度文字取值");
+    if (best.y.anchored) best.warnings.push("Y 轴两端刻度已对齐图框，坐标原点与端点按刻度文字取值");
     return best;
   }
 
