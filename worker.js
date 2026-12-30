@@ -1,7 +1,7 @@
 /* global importScripts, self, pdfjsLib, Tesseract, OffscreenCanvas, ImageData */
 "use strict";
 
-importScripts("./vendor/pdf.min.js", "./engine.js?v=20261230");
+importScripts("./vendor/pdf.min.js", "./engine.js?v=20261230b");
 
 const engine = self.PQEngine;
 const baseURL = new URL("./", self.location.href);
@@ -100,21 +100,76 @@ function ocrWords(data) {
   }
   return words;
 }
-async function recognizeBoxes(canvas) {
-  const worker = await getOCRWorker();
-  const blob = await canvas.convertToBlob({ type: "image/png" });
-  const result = await worker.recognize(blob, {}, { blocks: true, text: true });
-  const words = ocrWords(result.data);
-  if (!words.length) throw new Error("OCR 未识别到可用文字");
-  const boxes = words.filter(word => word.text && word.text.trim() && word.bbox).map(word => {
-    const { x0, y0, x1, y1 } = word.bbox;
-    return { text: word.text.trim(), x0, y0, x1, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, confidence: word.confidence || 0 };
-  });
-  return boxes;
+const OCR_DIGITS = "0123456789.,-";
+// 扫描件刻度数字通常又小又浅：先灰度化，再按 2% 分位裁掉背景做对比度拉伸，
+// 最后放大到接近 Tesseract 的最佳字号，可显著提升小字号刻度的识别率。
+function enhanceCanvas(canvas, scale, binarize) {
+  const width = Math.max(1, Math.round(canvas.width * scale));
+  const height = Math.max(1, Math.round(canvas.height * scale));
+  const output = new OffscreenCanvas(width, height);
+  const context = output.getContext("2d", { willReadFrequently: true });
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.drawImage(canvas, 0, 0, width, height);
+  const image = context.getImageData(0, 0, width, height);
+  const data = image.data;
+  const histogram = new Uint32Array(256);
+  for (let i = 0; i < data.length; i += 4) {
+    const value = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+    data[i] = data[i + 1] = data[i + 2] = value;
+    histogram[value]++;
+  }
+  const total = width * height;
+  let low = 0;
+  let high = 255;
+  let accumulated = 0;
+  for (let value = 0; value < 256; value++) {
+    accumulated += histogram[value];
+    if (accumulated > total * 0.02) { low = value; break; }
+  }
+  accumulated = 0;
+  for (let value = 255; value >= 0; value--) {
+    accumulated += histogram[value];
+    if (accumulated > total * 0.02) { high = value; break; }
+  }
+  const span = Math.max(1, high - low);
+  if (binarize) {
+    // Otsu 自适应阈值：低清扫描件的灰底、模糊边缘用固定阈值会连成一片，
+    // 自适应阈值能把刻度数字重新分离成清晰的黑白笔画。
+    let sum = 0;
+    for (let value = 0; value < 256; value++) sum += value * histogram[value];
+    let backgroundWeight = 0;
+    let backgroundSum = 0;
+    let bestVariance = -1;
+    let threshold = 128;
+    for (let value = 0; value < 256; value++) {
+      backgroundWeight += histogram[value];
+      if (!backgroundWeight) continue;
+      const foregroundWeight = total - backgroundWeight;
+      if (!foregroundWeight) break;
+      backgroundSum += value * histogram[value];
+      const backgroundMean = backgroundSum / backgroundWeight;
+      const foregroundMean = (sum - backgroundSum) / foregroundWeight;
+      const variance = backgroundWeight * foregroundWeight * (backgroundMean - foregroundMean) ** 2;
+      if (variance > bestVariance) { bestVariance = variance; threshold = value; }
+    }
+    for (let i = 0; i < data.length; i += 4) {
+      const value = data[i] > threshold ? 255 : 0;
+      data[i] = data[i + 1] = data[i + 2] = value;
+    }
+    context.putImageData(image, 0, 0);
+    return output;
+  }
+  for (let i = 0; i < data.length; i += 4) {
+    const value = Math.max(0, Math.min(255, ((data[i] - low) * 255) / span));
+    data[i] = data[i + 1] = data[i + 2] = value;
+  }
+  context.putImageData(image, 0, 0);
+  return output;
 }
-async function recognizeRotatedBoxes(canvas, clockwise) {
-  const rotated = new OffscreenCanvas(canvas.height, canvas.width);
-  const context = rotated.getContext("2d");
+function rotateCanvas(canvas, clockwise) {
+  const output = new OffscreenCanvas(canvas.height, canvas.width);
+  const context = output.getContext("2d");
   if (clockwise) {
     context.translate(canvas.height, 0);
     context.rotate(Math.PI / 2);
@@ -123,17 +178,39 @@ async function recognizeRotatedBoxes(canvas, clockwise) {
     context.rotate(-Math.PI / 2);
   }
   context.drawImage(canvas, 0, 0);
-  const boxes = await recognizeBoxes(rotated);
-  return boxes.map(box => {
-    const original = clockwise ? {
-      x0: box.y0, y0: canvas.height - box.x1,
-      x1: box.y1, y1: canvas.height - box.x0,
-    } : {
-      x0: canvas.width - box.y1, y0: box.x0,
-      x1: canvas.width - box.y0, y1: box.x1,
-    };
-    return { ...box, ...original, cx: (original.x0 + original.x1) / 2, cy: (original.y0 + original.y1) / 2 };
-  });
+  return output;
+}
+async function recognizeBoxes(canvas, whitelist) {
+  const worker = await getOCRWorker();
+  if (whitelist) await worker.setParameters({ tessedit_char_whitelist: whitelist });
+  try {
+    const blob = await canvas.convertToBlob({ type: "image/png" });
+    const result = await worker.recognize(blob, {}, { blocks: true, text: true });
+    return ocrWords(result.data).filter(word => word.text && word.text.trim() && word.bbox).map(word => {
+      const { x0, y0, x1, y1 } = word.bbox;
+      return { text: word.text.trim(), x0, y0, x1, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2, confidence: word.confidence || 0 };
+    });
+  } finally {
+    if (whitelist) await worker.setParameters({ tessedit_char_whitelist: "" });
+  }
+}
+// 把旋转过、放大过的画布上识别到的文字框还原到原始页面像素坐标。
+function restoreBox(box, rotate, pageWidth, pageHeight, scale) {
+  const scaledWidth = pageWidth * scale;
+  const scaledHeight = pageHeight * scale;
+  let x0 = box.x0;
+  let y0 = box.y0;
+  let x1 = box.x1;
+  let y1 = box.y1;
+  if (rotate === 1) {
+    x0 = box.y0; y0 = scaledHeight - box.x1;
+    x1 = box.y1; y1 = scaledHeight - box.x0;
+  } else if (rotate === -1) {
+    x0 = scaledWidth - box.y1; y0 = box.x0;
+    x1 = scaledWidth - box.y0; y1 = box.x1;
+  }
+  const restored = { x0: x0 / scale, y0: y0 / scale, x1: x1 / scale, y1: y1 / scale };
+  return { ...box, ...restored, cx: (restored.x0 + restored.x1) / 2, cy: (restored.y0 + restored.y1) / 2 };
 }
 async function selectCandidates(pdf, options, textCache) {
   if (options.pageNumber) {
@@ -160,6 +237,7 @@ async function selectCandidates(pdf, options, textCache) {
   const scanCount = Math.min(pdf.numPages, 100);
   for (let index = 0; index < scanCount; index++) {
     const page = await pdf.getPage(index + 1);
+    let rendered;
     try {
       rendered = await renderPage(page, 60);
     } catch (_) {
@@ -204,29 +282,83 @@ async function processPDF(buffer, options) {
         const missingUnits = calibration && (!(options.xUnit || calibration.x.unit) || !(options.yUnit || calibration.y.unit));
         if (!calibration || missingUnits) {
           postProgress(27, "文字标定不足，启动 OCR", `识别第 ${pageNumber} 页刻度与单位`, "axes");
-          let ocrBoxes = await recognizeBoxes(rendered.canvas);
-          let ocrCalibration = engine.calibrate(rendered.gray, ocrBoxes, options);
-          if (!ocrCalibration && calibration && missingUnits) {
-            const unitBoxes = boxes.filter(box => engine.detectFlowUnit(box.text) || engine.detectPressureUnit(box.text));
-            ocrCalibration = engine.calibrate(rendered.gray, ocrBoxes.concat(unitBoxes), options);
-          }
           const unitCompleteness = value => value ? Number(Boolean(options.xUnit || value.x.unit)) + Number(Boolean(options.yUnit || value.y.unit)) : -1;
           const calibrationRank = value => value ? unitCompleteness(value) * 1e9 + value.score : -1;
+          const pageWidth = rendered.canvas.width;
+          const pageHeight = rendered.canvas.height;
+          // 内存上限约 2400 万像素，避免放大后在高分屏或移动端爆内存。
+          const enhanceScale = Math.max(1, Math.min(1.8, Number(Math.sqrt(24000000 / (pageWidth * pageHeight)).toFixed(2))));
+          const textUnits = boxes.filter(box => engine.detectFlowUnit(box.text) || engine.detectPressureUnit(box.text));
+          const variants = [
+            { label: "整页", rotate: 0, enhance: false, binarize: false, whitelist: "" },
+            { label: "顺时针旋转", rotate: 1, enhance: false, binarize: false, whitelist: "" },
+            { label: "逆时针旋转", rotate: -1, enhance: false, binarize: false, whitelist: "" },
+            { label: "数字白名单", rotate: 0, enhance: false, binarize: false, whitelist: OCR_DIGITS },
+            { label: "数字白名单并顺时针旋转", rotate: 1, enhance: false, binarize: false, whitelist: OCR_DIGITS },
+            { label: "数字白名单并逆时针旋转", rotate: -1, enhance: false, binarize: false, whitelist: OCR_DIGITS },
+            { label: "增强整页", rotate: 0, enhance: true, binarize: false, whitelist: "" },
+            { label: "增强并顺时针旋转", rotate: 1, enhance: true, binarize: false, whitelist: "" },
+            { label: "增强并逆时针旋转", rotate: -1, enhance: true, binarize: false, whitelist: "" },
+            { label: "二值化整页", rotate: 0, enhance: true, binarize: true, whitelist: "" },
+            { label: "二值化并顺时针旋转", rotate: 1, enhance: true, binarize: true, whitelist: "" },
+            { label: "二值化并逆时针旋转", rotate: -1, enhance: true, binarize: true, whitelist: "" },
+            { label: "增强数字白名单", rotate: 0, enhance: true, binarize: false, whitelist: OCR_DIGITS },
+            { label: "二值化数字白名单", rotate: 0, enhance: true, binarize: true, whitelist: OCR_DIGITS },
+          ];
+          const ocrDeadline = Date.now() + 90000;
+          let ocrBoxes = [];
+          let ocrCalibration = null;
           let usedRotation = false;
-          for (const clockwise of [true, false]) {
+          let usedEnhancement = false;
+          let usedWhitelist = false;
+          for (let index = 0; index < variants.length; index++) {
             if (ocrCalibration && unitCompleteness(ocrCalibration) === 2) break;
-            postProgress(30, "识别竖排刻度", clockwise ? "顺时针旋转页面补充 OCR" : "逆时针旋转页面补充 OCR", "axes");
-            ocrBoxes = ocrBoxes.concat(await recognizeRotatedBoxes(rendered.canvas, clockwise));
-            const rotatedCalibration = engine.calibrate(rendered.gray, ocrBoxes, options);
-            if (rotatedCalibration && calibrationRank(rotatedCalibration) > calibrationRank(ocrCalibration)) {
-              ocrCalibration = rotatedCalibration;
-              usedRotation = true;
+            if (Date.now() > ocrDeadline) break;
+            const variant = variants[index];
+            postProgress(27 + Math.min(5, index), "多轮 OCR 识别", `第 ${pageNumber} 页：${variant.label}`, "axes");
+            const scale = variant.enhance ? enhanceScale : 1;
+            let canvas = rendered.canvas;
+            try {
+              if (variant.enhance) canvas = enhanceCanvas(canvas, scale, variant.binarize);
+              if (variant.rotate) canvas = rotateCanvas(canvas, variant.rotate === 1);
+            } catch (_) {
+              continue;
+            }
+            let found = [];
+            try {
+              found = await recognizeBoxes(canvas, variant.whitelist);
+            } catch (_) {
+              found = [];
+            }
+            if (!found.length) continue;
+            ocrBoxes = ocrBoxes.concat(found.map(box => restoreBox(box, variant.rotate, pageWidth, pageHeight, scale)));
+            let candidate = engine.calibrate(rendered.gray, ocrBoxes, options);
+            if (!candidate && textUnits.length) candidate = engine.calibrate(rendered.gray, ocrBoxes.concat(textUnits), options);
+            if (candidate && calibrationRank(candidate) > calibrationRank(ocrCalibration)) {
+              ocrCalibration = candidate;
+              usedRotation = variant.rotate !== 0;
+              usedEnhancement = Boolean(variant.enhance);
+              usedWhitelist = Boolean(variant.whitelist);
             }
           }
-          if (ocrCalibration && calibrationRank(ocrCalibration) >= calibrationRank(calibration)) {            calibration = ocrCalibration;
-            source = usedRotation ? "浏览器旋转 OCR + 网格线" : "浏览器 OCR + 网格线";
+          if (ocrCalibration && calibrationRank(ocrCalibration) >= calibrationRank(calibration)) {
+            // OCR 结果必须足够可靠才采纳：刻度太少或拟合误差偏大时宁可明确失败，
+            // 也不要给出看似正常但实际错误的坐标。
+            const reliable = ocrCalibration.x.samples.length >= 5
+              && ocrCalibration.y.samples.length >= 5
+              && ocrCalibration.x.relative <= 0.02
+              && ocrCalibration.y.relative <= 0.02;
+            if (!reliable) {
+              throw new Error("OCR 识别到的刻度不足以可靠标定（刻度数量或线性度不足）；请提高 PDF 清晰度、改用更高 DPI，或在“处理选项”中手动指定页码与坐标轴单位后重试");
+            }
+            calibration = ocrCalibration;
+            source = usedEnhancement
+              ? (usedRotation ? "浏览器增强旋转 OCR + 网格线" : "浏览器增强 OCR + 网格线")
+              : (usedRotation ? "浏览器旋转 OCR + 网格线" : "浏览器 OCR + 网格线");
             warnings.push("PDF 文字层不足以完成标定，已使用本地 Tesseract OCR");
-            if (usedRotation) warnings.push("普通 OCR 标定不完整，已通过旋转页面识别竖排刻度并转换回原坐标");
+            if (usedRotation) warnings.push("已通过旋转页面识别竖排刻度并转换回原坐标");
+            if (usedEnhancement) warnings.push(`已对第 ${pageNumber} 页做灰度对比度拉伸与 ${enhanceScale}× 放大后重新识别刻度`);
+            if (usedWhitelist) warnings.push("已用数字白名单模式重新识别刻度数字");
             warnings.push("扫描件 OCR 为实验功能：请重点核对双单位刻度列、页码与叠图后再使用 CSV");
           }
         }
