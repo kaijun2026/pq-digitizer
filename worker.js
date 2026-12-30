@@ -1,7 +1,7 @@
 /* global importScripts, self, pdfjsLib, Tesseract, OffscreenCanvas, ImageData */
 "use strict";
 
-importScripts("./vendor/pdf.min.js", "./engine.js?v=20261229-2");
+importScripts("./vendor/pdf.min.js", "./engine.js?v=20261230");
 
 const engine = self.PQEngine;
 const baseURL = new URL("./", self.location.href);
